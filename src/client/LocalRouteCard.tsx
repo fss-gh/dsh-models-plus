@@ -1,4 +1,5 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback, useId, useLayoutEffect, useRef } from 'react'
+import { createPortal } from 'react-dom'
 import type { ReactNode } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import styles from './LocalRouteCard.module.css'
@@ -8,7 +9,6 @@ interface LocalRouteNsInfo {
   ns: string
   enabled: boolean
   port: number
-  pathPrefix: string[]
   revision: number
 }
 
@@ -20,20 +20,7 @@ function resolveLocalRouteSettings(namespaces: any[]): LocalRouteNsInfo {
       ns: 'dsh-local-route',
       enabled: val?.enabled === true,
       port: typeof val?.port === 'number' ? val.port : 8317,
-      pathPrefix: [],
       revision: own.revision ?? 0,
-    }
-  }
-
-  const piAi = namespaces?.find((n: any) => n.ns === 'llm-pi-ai')
-  if (piAi) {
-    const val = piAi.value
-    return {
-      ns: 'llm-pi-ai',
-      enabled: val?.localRoute?.enabled === true,
-      port: typeof val?.localRoute?.port === 'number' ? val.localRoute.port : 8317,
-      pathPrefix: ['localRoute'],
-      revision: piAi.revision ?? 0,
     }
   }
 
@@ -41,7 +28,6 @@ function resolveLocalRouteSettings(namespaces: any[]): LocalRouteNsInfo {
     ns: 'dsh-local-route',
     enabled: false,
     port: 8317,
-    pathPrefix: [],
     revision: 0,
   }
 }
@@ -58,6 +44,245 @@ function parseJsonObject(text: string): { ok: boolean; value?: Record<string, un
   } catch {
     return { ok: false }
   }
+}
+
+const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
+
+function parseHeaders(text: string): { ok: boolean; value?: Record<string, string> } {
+  const parsed = parseJsonObject(text)
+  if (!parsed.ok) return { ok: false }
+  if (parsed.value === undefined) return { ok: true, value: undefined }
+  const headers: Record<string, string> = {}
+  for (const [name, value] of Object.entries(parsed.value)) {
+    if (!HEADER_NAME.test(name) || typeof value !== 'string' || /[\r\n\0]/.test(value)) return { ok: false }
+    headers[name] = value
+  }
+  return { ok: true, value: headers }
+}
+
+interface SelectOption {
+  value: string
+  label: string
+}
+
+const VIEWPORT_MARGIN = 8
+const MENU_GAP = 4
+
+function SelectMenu({
+  value,
+  options,
+  onChange,
+  ariaLabel,
+  className,
+  align = 'left',
+}: {
+  value: string
+  options: SelectOption[]
+  onChange: (value: string) => void
+  ariaLabel: string
+  className: string
+  align?: 'left' | 'right'
+}) {
+  const [open, setOpen] = useState(false)
+  const [activeIndex, setActiveIndex] = useState(0)
+  const [anchorWidth, setAnchorWidth] = useState(0)
+  const [position, setPosition] = useState<{ top: number; left: number } | null>(null)
+  const listId = useId()
+  const buttonRef = useRef<HTMLButtonElement>(null)
+  const menuRef = useRef<HTMLUListElement>(null)
+
+  const selectedIndex = Math.max(0, options.findIndex(option => option.value === value))
+  const selectedLabel = options[selectedIndex]?.label ?? ''
+
+  const openMenu = (index: number) => {
+    setAnchorWidth(buttonRef.current?.getBoundingClientRect().width ?? 0)
+    setActiveIndex(Math.min(Math.max(index, 0), Math.max(options.length - 1, 0)))
+    setPosition(null)
+    setOpen(true)
+  }
+
+  const choose = (index: number) => {
+    const option = options[index]
+    if (option && option.value !== value) onChange(option.value)
+    setOpen(false)
+    buttonRef.current?.focus()
+  }
+
+  const findTypeahead = (char: string, from: number): number => {
+    for (let step = 1; step <= options.length; step++) {
+      const index = (from + step) % options.length
+      if (options[index].label.toLowerCase().startsWith(char)) return index
+    }
+    return -1
+  }
+
+  useLayoutEffect(() => {
+    if (!open) return
+    const button = buttonRef.current
+    const menu = menuRef.current
+    if (!button || !menu) return
+    const trigger = button.getBoundingClientRect()
+    const surface = menu.getBoundingClientRect()
+    const maxLeft = Math.max(VIEWPORT_MARGIN, window.innerWidth - VIEWPORT_MARGIN - surface.width)
+    const alignedLeft = align === 'right' ? trigger.right - surface.width : trigger.left
+    const left = Math.min(Math.max(VIEWPORT_MARGIN, alignedLeft), maxLeft)
+    let top = trigger.bottom + MENU_GAP
+    if (top + surface.height > window.innerHeight - VIEWPORT_MARGIN) {
+      const above = trigger.top - MENU_GAP - surface.height
+      top = above >= VIEWPORT_MARGIN ? above : Math.max(VIEWPORT_MARGIN, window.innerHeight - VIEWPORT_MARGIN - surface.height)
+    }
+    setPosition({ top, left })
+  }, [open, align, anchorWidth, options.length])
+
+  useEffect(() => {
+    if (!open) return
+    const closeOutside = (event: PointerEvent) => {
+      const target = event.target
+      if (!(target instanceof Node)) return
+      if (buttonRef.current?.contains(target) || menuRef.current?.contains(target)) return
+      setOpen(false)
+    }
+    const closeOnViewportChange = (event: Event) => {
+      if (event.type === 'scroll' && event.target instanceof Node && menuRef.current?.contains(event.target)) return
+      setOpen(false)
+    }
+    document.addEventListener('pointerdown', closeOutside, true)
+    window.addEventListener('scroll', closeOnViewportChange, true)
+    window.addEventListener('resize', closeOnViewportChange)
+    window.addEventListener('blur', closeOnViewportChange)
+    return () => {
+      document.removeEventListener('pointerdown', closeOutside, true)
+      window.removeEventListener('scroll', closeOnViewportChange, true)
+      window.removeEventListener('resize', closeOnViewportChange)
+      window.removeEventListener('blur', closeOnViewportChange)
+    }
+  }, [open])
+
+  useEffect(() => {
+    if (!open || !position) return
+    menuRef.current?.querySelector<HTMLElement>(`[data-index="${activeIndex}"]`)?.scrollIntoView({ block: 'nearest' })
+  }, [open, position, activeIndex])
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (options.length === 0) return
+    const lastIndex = options.length - 1
+    const char = event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey ? event.key.toLowerCase() : ''
+    if (!open) {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
+        event.preventDefault()
+        openMenu(event.key === 'ArrowUp' || event.key === 'End' ? lastIndex : selectedIndex)
+      } else if (char) {
+        const match = findTypeahead(char, selectedIndex)
+        if (match >= 0) {
+          event.preventDefault()
+          openMenu(match)
+        }
+      }
+      return
+    }
+    if (char) {
+      event.preventDefault()
+      const match = findTypeahead(char, activeIndex)
+      if (match >= 0) setActiveIndex(match)
+      return
+    }
+    switch (event.key) {
+      case 'ArrowDown':
+        event.preventDefault()
+        setActiveIndex(index => Math.min(lastIndex, index + 1))
+        break
+      case 'ArrowUp':
+        event.preventDefault()
+        setActiveIndex(index => Math.max(0, index - 1))
+        break
+      case 'Home':
+        event.preventDefault()
+        setActiveIndex(0)
+        break
+      case 'End':
+        event.preventDefault()
+        setActiveIndex(lastIndex)
+        break
+      case 'Enter':
+      case ' ':
+        event.preventDefault()
+        choose(activeIndex)
+        break
+      case 'Escape':
+        event.preventDefault()
+        setOpen(false)
+        break
+      case 'Tab':
+        setOpen(false)
+        break
+    }
+  }
+
+  const menu = open ? createPortal(
+    <ul
+      ref={menuRef}
+      id={listId}
+      role="listbox"
+      aria-label={ariaLabel}
+      className={styles.selectPopup}
+      style={{
+        top: position?.top ?? 0,
+        left: position?.left ?? 0,
+        minWidth: anchorWidth > 0 ? anchorWidth : undefined,
+        visibility: position ? 'visible' : 'hidden',
+      }}
+    >
+      {options.map((option, index) => (
+        <li
+          key={option.value}
+          id={`${listId}-option-${index}`}
+          data-index={index}
+          role="option"
+          aria-selected={index === selectedIndex}
+          className={`${styles.selectOption}${index === activeIndex ? ` ${styles.selectOptionActive}` : ''}`}
+          onMouseDown={event => event.preventDefault()}
+          onMouseEnter={() => setActiveIndex(index)}
+          onClick={() => choose(index)}
+        >
+          <span className={styles.selectOptionLabel}>{option.label}</span>
+          {index === selectedIndex ? (
+            <svg className={styles.selectCheck} viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M3.5 8.5l3 3 6-6.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          ) : null}
+        </li>
+      ))}
+    </ul>,
+    document.body,
+  ) : null
+
+  return (
+    <div className={`${styles.selectMenu}${className ? ` ${className}` : ''}`}>
+      <button
+        ref={buttonRef}
+        type="button"
+        role="combobox"
+        className={styles.selectTrigger}
+        aria-label={ariaLabel}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-controls={open ? listId : undefined}
+        aria-activedescendant={open ? `${listId}-option-${activeIndex}` : undefined}
+        onClick={() => (open ? setOpen(false) : openMenu(selectedIndex))}
+        onKeyDown={handleKeyDown}
+      >
+        <span className={styles.selectValue}>{selectedLabel}</span>
+        <svg
+          className={`${styles.selectChevron}${open ? ` ${styles.selectChevronOpen}` : ''}`}
+          viewBox="0 0 16 16"
+          aria-hidden="true"
+        >
+          <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </button>
+      {menu}
+    </div>
+  )
 }
 
 export function LocalRouteCard({
@@ -81,6 +306,7 @@ export function LocalRouteCard({
   const [outboundApi, setOutboundApi] = useState<string>('')
   const [headersText, setHeadersText] = useState('')
   const [bodyText, setBodyText] = useState('')
+  const [nativeCustomization, setNativeCustomization] = useState(true)
   const [savingProvider, setSavingProvider] = useState(false)
   const [providerSaveSuccess, setProviderSaveSuccess] = useState(false)
   const [providerError, setProviderError] = useState<string | null>(null)
@@ -117,9 +343,8 @@ export function LocalRouteCard({
       if (!portDirtyRef.current) setPortDraft(String(info.port))
 
       const piAi = res.value.namespaces.find((n: any) => n.ns === 'llm-pi-ai')
-      if (!piAi?.value?.providers) return
-      setPiAiRevision(piAi.revision)
-      const provs = piAi.value.providers as Record<string, any>
+      setPiAiRevision(piAi?.revision ?? 0)
+      const provs = (piAi?.value?.providers ?? {}) as Record<string, any>
       setRawProviders(provs)
       const list = Object.entries(provs).map(([id, item]: [string, any]) => ({
         id,
@@ -159,6 +384,7 @@ export function LocalRouteCard({
     setOutboundApi(cur.api ?? '')
     setHeadersText(cur.headers ? JSON.stringify(cur.headers, null, 2) : '')
     setBodyText(cur.bodyOverrides ? JSON.stringify(cur.bodyOverrides, null, 2) : '')
+    setNativeCustomization(cur.nativeCustomization !== false)
   }, [selectedProvider, rawProviders])
 
   // 当用户主动切换渠道时才重置状态
@@ -180,14 +406,10 @@ export function LocalRouteCard({
     try {
       const remote = (ctx as any)?.remote
       const targetNs = nsInfo?.ns ?? 'dsh-local-route'
-      const ops = (nsInfo?.pathPrefix.length ?? 0) === 0
-        ? [
-            { op: 'set', path: ['enabled'], value: nextEnabled },
-            { op: 'set', path: ['port'], value: targetPort },
-          ]
-        : [
-            { op: 'set', path: [...nsInfo!.pathPrefix], value: { enabled: nextEnabled, port: targetPort } },
-          ]
+      const ops = [
+        { op: 'set', path: ['enabled'], value: nextEnabled },
+        { op: 'set', path: ['port'], value: targetPort },
+      ]
 
       const res = await remote?.settings?.mutate(targetNs, ops, nsInfo?.revision)
       if (res?.ok) {
@@ -224,7 +446,7 @@ export function LocalRouteCard({
     }
   }
 
-  const headerParse = parseJsonObject(headersText)
+  const headerParse = parseHeaders(headersText)
   const bodyParse = parseJsonObject(bodyText)
   const headersValid = headerParse.ok
   const bodyValid = bodyParse.ok
@@ -268,6 +490,9 @@ export function LocalRouteCard({
       } else {
         ops.push({ op: 'unset', path: [...basePath, 'bodyOverrides'] })
       }
+
+      // DSH 原生调用支持开关
+      ops.push({ op: 'set', path: [...basePath, 'nativeCustomization'], value: nativeCustomization })
 
       const res = await remote?.settings?.mutate('llm-pi-ai', ops, piAiRevision)
       if (res?.ok) {
@@ -352,7 +577,7 @@ export function LocalRouteCard({
 
       {failure !== undefined ? <p className={styles.error}>{failure}</p> : null}
 
-      {/* 渠道协议与参数映射区域 */}
+      {/* 渠道设置区域 */}
       <div className={styles.panelSection}>
         <h4 className={styles.panelHeading}>{t('providerConfigHeading')}</h4>
 
@@ -363,85 +588,117 @@ export function LocalRouteCard({
             {/* 目标渠道选择器 */}
             <div className={styles.providerRow}>
               <span className={styles.fieldLabel}>{t('selectProviderLabel')}</span>
-              <select
-                className={styles.providerSelect}
+              <SelectMenu
+                className={styles.providerSelectMenu}
+                ariaLabel={t('selectProviderLabel')}
                 value={selectedProvider}
-                onChange={e => handleSelectProvider(e.target.value)}
-              >
-                {providerList.map(p => (
-                  <option key={p.id} value={p.id}>{p.name}</option>
-                ))}
-              </select>
+                options={providerList.map(p => ({ value: p.id, label: p.name }))}
+                onChange={handleSelectProvider}
+              />
             </div>
 
             {selectedProvider && (
-              <div className={styles.panelBox}>
-                {/* 协议选择行：上游模型协议 与 本地路由对外协议 */}
-                <div className={styles.protocolGrid}>
-                  {/* 1. 上游模型协议 */}
-                  <div>
-                    <div className={styles.protocolField}>
-                      <span className={styles.fieldLabel}>{t('upstreamApi')}</span>
+              <div className={styles.customizationBody}>
+                <div className={styles.customizationGrid}>
+                  {/* 左栏：协议转换 */}
+                  <div className={styles.panelBox}>
+                    <h5 className={styles.columnHeading}>{t('protocolConversionHeading')}</h5>
+                    {/* 1. 上游模型协议 */}
+                    <div>
+                      <div className={styles.protocolField}>
+                        <span className={styles.fieldLabel}>{t('upstreamApi')}</span>
+                      </div>
+                      <SelectMenu
+                        className={styles.protocolSelectMenu}
+                        ariaLabel={t('upstreamApi')}
+                        value={outboundApi}
+                        options={[
+                          { value: '', label: t('upstreamApiAuto') },
+                          { value: 'openai-completions', label: t('protocolOpenAiCompletions') },
+                          { value: 'anthropic-messages', label: t('protocolAnthropicMessages') },
+                          { value: 'openai-responses', label: t('protocolOpenAiResponses') },
+                        ]}
+                        onChange={value => editForm(() => { setOutboundApi(value) })}
+                      />
+                      <p className={styles.fieldHint}>{t('upstreamApiHint')}</p>
                     </div>
-                    <select
-                      className={styles.protocolSelect}
-                      value={outboundApi}
-                      onChange={e => editForm(() => { setOutboundApi(e.target.value) })}
-                    >
-                      <option value="">{t('upstreamApiAuto')}</option>
-                      <option value="openai-completions">{t('protocolOpenAiCompletions')}</option>
-                      <option value="anthropic-messages">{t('protocolAnthropicMessages')}</option>
-                      <option value="openai-responses">{t('protocolOpenAiResponses')}</option>
-                    </select>
-                  </div>
 
-                  {/* 2. 本地路由对外协议 */}
-                  <div>
-                    <div className={styles.protocolField}>
-                      <span className={styles.fieldLabel}>{t('localRouteClientApi')}</span>
+                    {/* 2. 本地路由对外协议 */}
+                    <div>
+                      <div className={styles.protocolField}>
+                        <span className={styles.fieldLabel}>{t('localRouteClientApi')}</span>
+                      </div>
+                      <SelectMenu
+                        className={styles.protocolSelectMenu}
+                        ariaLabel={t('localRouteClientApi')}
+                        value={inboundApi}
+                        align="right"
+                        options={[
+                          { value: '', label: t('protocolAuto') },
+                          { value: 'openai-completions', label: t('protocolOpenAiCompletions') },
+                          { value: 'anthropic-messages', label: t('protocolAnthropicMessages') },
+                          { value: 'openai-responses', label: t('protocolOpenAiResponses') },
+                        ]}
+                        onChange={value => editForm(() => { setInboundApi(value) })}
+                      />
+                      <p className={styles.fieldHint}>{t('localRouteClientApiHint')}</p>
                     </div>
-                    <select
-                      className={styles.protocolSelect}
-                      value={inboundApi}
-                      onChange={e => editForm(() => { setInboundApi(e.target.value) })}
-                    >
-                      <option value="">{t('protocolAuto')}</option>
-                      <option value="openai-completions">{t('protocolOpenAiCompletions')}</option>
-                      <option value="anthropic-messages">{t('protocolAnthropicMessages')}</option>
-                      <option value="openai-responses">{t('protocolOpenAiResponses')}</option>
-                    </select>
+                  </div>
+
+                  {/* 右栏：请求定制 */}
+                  <div className={styles.panelBox}>
+                    <h5 className={styles.columnHeading}>{t('requestCustomizationHeading')}</h5>
+
+                    {/* 请求头覆盖 */}
+                    <div>
+                      <div className={styles.jsonHead}>
+                        <span className={styles.fieldLabel}>{t('headers')}</span>
+                        {!headersValid && <span className={styles.error}>{t('headersInvalid')}</span>}
+                      </div>
+                      <textarea
+                        rows={2}
+                        className={`${styles.jsonInput} ${headersValid ? '' : styles.jsonInputInvalid}`}
+                        value={headersText}
+                        placeholder={t('headersPlaceholder')}
+                        onChange={e => editForm(() => { setHeadersText(e.target.value) })}
+                      />
+                    </div>
+
+                    {/* 请求体覆盖 */}
+                    <div>
+                      <div className={styles.jsonHead}>
+                        <span className={styles.fieldLabel}>{t('bodyOverrides')}</span>
+                        {!bodyValid && <span className={styles.error}>{t('bodyOverridesInvalid')}</span>}
+                      </div>
+                      <textarea
+                        rows={2}
+                        className={`${styles.jsonInput} ${bodyValid ? '' : styles.jsonInputInvalid}`}
+                        value={bodyText}
+                        placeholder={t('bodyOverridesPlaceholder')}
+                        onChange={e => editForm(() => { setBodyText(e.target.value) })}
+                      />
+                    </div>
+
+                    <div className={styles.nativeRow}>
+                      <span className={styles.fieldLabel}>{t('nativeCustomization')}</span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={nativeCustomization}
+                        aria-label={t('nativeCustomization')}
+                        title={t('nativeCustomizationHint')}
+                        className={styles.routeSwitch}
+                        onClick={() => editForm(() => setNativeCustomization(value => !value))}
+                      >
+                        <span className={styles.routeSwitchTrack} data-on={nativeCustomization || undefined} aria-hidden="true">
+                          <span className={styles.routeSwitchThumb} />
+                        </span>
+                      </button>
+                    </div>
                   </div>
                 </div>
 
-                {/* 请求头覆盖 */}
-                <div>
-                  <div className={styles.jsonHead}>
-                    <span className={styles.fieldLabel}>{t('headers')}</span>
-                    {!headersValid && <span className={styles.error}>{t('headersInvalid')}</span>}
-                  </div>
-                  <textarea
-                    rows={2}
-                    className={`${styles.jsonInput} ${headersValid ? '' : styles.jsonInputInvalid}`}
-                    value={headersText}
-                    placeholder={t('headersPlaceholder')}
-                    onChange={e => editForm(() => { setHeadersText(e.target.value) })}
-                  />
-                </div>
-
-                {/* 请求体覆盖 */}
-                <div>
-                  <div className={styles.jsonHead}>
-                    <span className={styles.fieldLabel}>{t('bodyOverrides')}</span>
-                    {!bodyValid && <span className={styles.error}>{t('bodyOverridesInvalid')}</span>}
-                  </div>
-                  <textarea
-                    rows={2}
-                    className={`${styles.jsonInput} ${bodyValid ? '' : styles.jsonInputInvalid}`}
-                    value={bodyText}
-                    placeholder={t('bodyOverridesPlaceholder')}
-                    onChange={e => editForm(() => { setBodyText(e.target.value) })}
-                  />
-                </div>
+                <p className={styles.scopeHint}>{t('requestCustomizationScope')}</p>
 
                 <div className={styles.actionsRow}>
                   <button

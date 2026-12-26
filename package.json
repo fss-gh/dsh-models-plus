@@ -35,7 +35,7 @@
     "build": "tsdown",
     "watch": "tsdown --watch",
     "typecheck": "tsc --noEmit",
-    "smoke": "node --experimental-transform-types scripts/smoke-local-route.mjs"
+    "smoke": "node --experimental-transform-types scripts/smoke-local-route.mjs && node --experimental-transform-types scripts/smoke-native-request.mjs"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "^4.0.4",

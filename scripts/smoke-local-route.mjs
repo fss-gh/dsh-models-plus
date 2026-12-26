@@ -15,6 +15,8 @@ import { createServer } from 'node:http'
 import { connect } from 'node:net'
 import assert from 'node:assert/strict'
 import { LocalRouteServer } from '../src/local-route.ts'
+import { resolveProfiles } from '../src/config.ts'
+import { Config as LocalRouteConfigSchema } from '../src/index.ts'
 
 const HOST = '127.0.0.1'
 const sleep = ms => new Promise(r => setTimeout(r, ms))
@@ -45,6 +47,44 @@ async function respond(res) {
     }))
     return
   }
+  if (behavior === 'openai-responses-json') {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({
+      id: 'resp_1', object: 'response', status: 'completed', model: 'gpt-test',
+      output: [{
+        id: 'msg_1', type: 'message', status: 'completed', role: 'assistant',
+        content: [{ type: 'output_text', text: 'hello from responses', annotations: [] }],
+      }],
+      usage: { input_tokens: 9, output_tokens: 4, total_tokens: 13 },
+    }))
+    return
+  }
+  if (behavior === 'openai-tool-json') {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({
+      id: 'chatcmpl-tool', object: 'chat.completion', model: 'gpt-test',
+      choices: [{
+        index: 0,
+        message: {
+          role: 'assistant', content: null,
+          tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{"q":"x"}' } }],
+        },
+        finish_reason: 'tool_calls',
+      }],
+      usage: { prompt_tokens: 10, completion_tokens: 5 },
+    }))
+    return
+  }
+  if (behavior === 'anthropic-error') {
+    res.writeHead(400, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'bad request from anthropic' } }))
+    return
+  }
+  if (behavior === 'stall-body') {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.write('{"id":"partial"')
+    return
+  }
   res.writeHead(200, { 'content-type': 'application/json' })
   res.end(JSON.stringify({
     id: 'chatcmpl-1', object: 'chat.completion', model: 'gpt-test',
@@ -65,10 +105,11 @@ const upstream = createServer(async (req, res) => {
   await respond(res)
 })
 await new Promise(r => upstream.listen(0, HOST, r))
-const baseUrl = `http://${HOST}:${upstream.address().port}/v1`
+const upstreamRoot = `http://${HOST}:${upstream.address().port}`
+const baseUrl = `${upstreamRoot}/v1`
 
-const model = (id, api) => ({
-  id, name: id, api, provider: 'p', baseUrl, maxTokens: 4096, contextWindow: 32768,
+const model = (id, api, modelBaseUrl = baseUrl) => ({
+  id, name: id, api, provider: 'p', baseUrl: modelBaseUrl, maxTokens: 4096, contextWindow: 32768,
   input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 })
 const profile = (provider, models, extra = {}) => ({
@@ -76,8 +117,19 @@ const profile = (provider, models, extra = {}) => ({
   configuredMaxTokens: new Map(), piProvider: { getModels: () => models }, ...extra,
 })
 
-const openai = profile('alpha', [model('shared-model', 'openai-completions'), model('alpha-only', 'openai-completions')])
-const anthropic = profile('beta', [model('shared-model', 'anthropic-messages'), model('claude-only', 'anthropic-messages')])
+const openai = profile('alpha', [
+  model('shared-model', 'openai-completions'),
+  model('alpha-only', 'openai-completions'),
+  model('zhipu-chat', 'openai-completions', `${upstreamRoot}/api/coding/paas/v4`),
+  model('zhipu-responses', 'openai-responses', `${upstreamRoot}/api/coding/paas/v4`),
+  model('responses-model', 'openai-responses'),
+])
+const anthropic = profile('beta', [
+  model('shared-model', 'anthropic-messages'),
+  model('claude-only', 'anthropic-messages'),
+  model('anthropic-root', 'anthropic-messages', `${upstreamRoot}/anthropic`),
+  model('anthropic-v1', 'anthropic-messages', `${upstreamRoot}/anthropic/v1`),
+])
 const pinned = profile('gamma', [model('pinned-model', 'openai-completions')], { inboundApi: 'anthropic-messages' })
 const custom = profile('delta', [model('custom-model', 'openai-completions')], {
   headers: { 'x-custom': 'yes' },
@@ -144,6 +196,27 @@ async function test(name, fn) {
     behavior = DEFAULT_BEHAVIOR
   }
 }
+
+await test('local-route config fields carry the volatile marker', async () => {
+  assert.equal(LocalRouteConfigSchema.dict.enabled.meta.volatile, true)
+  assert.equal(LocalRouteConfigSchema.dict.port.meta.volatile, true)
+})
+
+await test('resolved local-route config exposes writable volatile references', async () => {
+  const VOLATILE_WRITE = Symbol.for('cosmokit.volatile.write')
+  const resolved = LocalRouteConfigSchema({ enabled: false, port: 8317 })
+  assert.equal(typeof resolved.enabled.get, 'function')
+  assert.equal(typeof resolved.port.get, 'function')
+  assert.equal(VOLATILE_WRITE in resolved.enabled, true)
+  assert.equal(resolved.enabled.get(), false)
+  assert.equal(resolved.port.get(), 8317)
+
+  const reference = resolved.enabled
+  const next = LocalRouteConfigSchema({ enabled: true, port: 8318 })
+  reference[VOLATILE_WRITE](next.enabled.get())
+  assert.equal(resolved.enabled, reference)
+  assert.equal(reference.get(), true)
+})
 
 await test('GET /health lists routes and endpoints', async () => {
   const res = await fetch(`http://${HOST}:${port}/health`)
@@ -299,6 +372,251 @@ await test('the server keeps serving after an aborted request', async () => {
   const response = await rawExchange('/v1/chat/completions', { model: 'alpha-only', messages: [] })
   assert.match(response.received, /HTTP\/1\.1 200/)
   assert.match(response.received, /hello from upstream/)
+})
+
+await test('OpenAI-compatible versioned base URLs keep their version path', async () => {
+  const chat = await call('/v1/chat/completions', { model: 'zhipu-chat', messages: [] })
+  assert.equal(chat.status, 200)
+  assert.equal(seen.at(-1).url, '/api/coding/paas/v4/chat/completions')
+  behavior = 'openai-responses-json'
+  const responses = await call('/v1/responses', { model: 'zhipu-responses', input: 'hi' })
+  assert.equal(responses.status, 200)
+  assert.equal(seen.at(-1).url, '/api/coding/paas/v4/responses')
+})
+
+await test('Anthropic base URLs join /v1/messages without duplicating /v1', async () => {
+  behavior = 'anthropic-json'
+  const root = await call('/v1/messages', { model: 'anthropic-root', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] })
+  assert.equal(root.status, 200)
+  assert.equal(seen.at(-1).url, '/anthropic/v1/messages')
+  const v1 = await call('/v1/messages', { model: 'anthropic-v1', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] })
+  assert.equal(v1.status, 200)
+  assert.equal(seen.at(-1).url, '/anthropic/v1/messages')
+})
+
+await test('Responses output text is extracted for Chat and Anthropic callers', async () => {
+  behavior = 'openai-responses-json'
+  const chat = await call('/v1/chat/completions', { model: 'responses-model', messages: [{ role: 'user', content: 'hi' }] })
+  assert.equal(chat.status, 200)
+  assert.equal(chat.json.choices[0].message.content, 'hello from responses')
+  assert.equal(chat.json.usage.prompt_tokens, 9)
+  const anthropic = await call('/v1/messages', { model: 'responses-model', max_tokens: 32, messages: [{ role: 'user', content: 'hi' }] })
+  assert.equal(anthropic.status, 200)
+  assert.equal(anthropic.json.content[0].text, 'hello from responses')
+})
+
+await test('caller credentials are not forwarded across protocols', async () => {
+  const anthropic = await call(
+    '/v1/messages',
+    { model: 'alpha-only', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+    { authorization: 'Bearer client-key', 'x-api-key': 'client-x-key' },
+  )
+  assert.equal(anthropic.status, 200)
+  const toChat = seen.at(-1)
+  assert.equal(toChat.headers.authorization, 'Bearer key-for-alpha')
+  assert.equal(toChat.headers['x-api-key'], undefined)
+  behavior = 'anthropic-json'
+  const chat = await call(
+    '/v1/chat/completions',
+    { model: 'claude-only', messages: [{ role: 'user', content: 'hi' }] },
+    { authorization: 'Bearer client-key', 'x-api-key': 'client-x-key' },
+  )
+  assert.equal(chat.status, 200)
+  const toAnthropic = seen.at(-1)
+  assert.equal(toAnthropic.headers['x-api-key'], 'key-for-beta')
+  assert.equal(toAnthropic.headers.authorization, undefined)
+})
+
+await test('string provider selector is stripped while routing preference objects pass through', async () => {
+  const object = await call('/v1/chat/completions', {
+    model: 'alpha-only', messages: [], provider: { order: ['x'], allow_fallbacks: false },
+  })
+  assert.equal(object.status, 200)
+  assert.deepEqual(seen.at(-1).body.provider, { order: ['x'], allow_fallbacks: false })
+  const selector = await call('/v1/chat/completions', { model: 'alpha-only', messages: [], provider: 'alpha' })
+  assert.equal(selector.status, 200)
+  assert.equal('provider' in seen.at(-1).body, false)
+})
+
+await test('tool_choice is translated between protocols', async () => {
+  const anthropic = await call('/v1/messages', {
+    model: 'alpha-only', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }],
+    tools: [{ name: 'lookup', description: 'd', input_schema: { type: 'object' } }],
+    tool_choice: { type: 'tool', name: 'lookup' },
+  })
+  assert.equal(anthropic.status, 200)
+  assert.deepEqual(seen.at(-1).body.tool_choice, { type: 'function', function: { name: 'lookup' } })
+
+  behavior = 'anthropic-json'
+  const chatRequired = await call('/v1/chat/completions', {
+    model: 'claude-only', messages: [{ role: 'user', content: 'hi' }],
+    tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }],
+    tool_choice: 'required',
+  })
+  assert.equal(chatRequired.status, 200)
+  assert.deepEqual(seen.at(-1).body.tool_choice, { type: 'any' })
+  const chatNamed = await call('/v1/chat/completions', {
+    model: 'claude-only', messages: [{ role: 'user', content: 'hi' }],
+    tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }],
+    tool_choice: { type: 'function', function: { name: 'lookup' } },
+  })
+  assert.equal(chatNamed.status, 200)
+  assert.deepEqual(seen.at(-1).body.tool_choice, { type: 'tool', name: 'lookup' })
+
+  behavior = 'openai-json'
+  const responses = await call('/v1/responses', {
+    model: 'alpha-only', input: 'hi',
+    tools: [{ type: 'function', name: 'lookup', parameters: { type: 'object' } }],
+    tool_choice: { type: 'function', name: 'lookup' },
+  })
+  assert.equal(responses.status, 200)
+  const upstream = seen.at(-1).body
+  assert.deepEqual(upstream.tool_choice, { type: 'function', function: { name: 'lookup' } })
+  assert.equal(upstream.tools[0].function.name, 'lookup')
+})
+
+await test('Anthropic thinking blocks are not forwarded and tool results map to tool messages', async () => {
+  const result = await call('/v1/messages', {
+    model: 'alpha-only', max_tokens: 64,
+    messages: [
+      { role: 'user', content: 'hi' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'secret' },
+          { type: 'text', text: 'visible' },
+          { type: 'tool_use', id: 'toolu_1', name: 'lookup', input: { q: 1 } },
+        ],
+      },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: [{ type: 'text', text: 'result-text' }] }] },
+    ],
+  })
+  assert.equal(result.status, 200)
+  const body = seen.at(-1).body
+  const serialized = JSON.stringify(body)
+  assert.equal(serialized.includes('thinking'), false)
+  assert.equal(serialized.includes('secret'), false)
+  assert.equal(body.system, undefined)
+  const assistant = body.messages.find(message => message.role === 'assistant')
+  assert.equal(assistant.content, 'visible')
+  assert.equal(assistant.tool_calls[0].id, 'toolu_1')
+  const tool = body.messages.find(message => message.role === 'tool')
+  assert.equal(tool.tool_call_id, 'toolu_1')
+  assert.equal(tool.content, 'result-text')
+})
+
+await test('consecutive tool results are grouped into one Anthropic user message', async () => {
+  behavior = 'anthropic-json'
+  const result = await call('/v1/chat/completions', {
+    model: 'claude-only',
+    messages: [
+      { role: 'user', content: 'hi' },
+      {
+        role: 'assistant', content: null,
+        tool_calls: [
+          { id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{"q":1}' } },
+          { id: 'call_2', type: 'function', function: { name: 'lookup', arguments: '{"q":2}' } },
+        ],
+      },
+      { role: 'tool', tool_call_id: 'call_1', content: 'a' },
+      { role: 'tool', tool_call_id: 'call_2', content: 'b' },
+    ],
+  })
+  assert.equal(result.status, 200)
+  const messages = seen.at(-1).body.messages
+  const last = messages[messages.length - 1]
+  assert.equal(last.role, 'user')
+  assert.ok(Array.isArray(last.content))
+  const results = last.content.filter(block => block.type === 'tool_result')
+  assert.equal(results.length, 2)
+  assert.deepEqual(results.map(block => block.tool_use_id), ['call_1', 'call_2'])
+})
+
+await test('synthetic Anthropic stream emits tool_use input deltas', async () => {
+  behavior = 'openai-tool-json'
+  const response = await call('/v1/messages', {
+    model: 'alpha-only', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }], stream: true,
+  })
+  assert.equal(response.status, 200)
+  assert.match(response.text, /event: content_block_start/)
+  assert.ok(response.text.includes('"type":"tool_use"'))
+  assert.ok(response.text.includes('event: content_block_delta'))
+  assert.ok(response.text.includes('"type":"input_json_delta"'))
+  assert.ok(response.text.includes('partial_json'))
+  assert.ok(response.text.includes('lookup'))
+  assert.ok(response.text.includes('event: message_stop'))
+})
+
+await test('synthetic Responses stream emits output items and text deltas', async () => {
+  behavior = 'openai-tool-json'
+  const tool = await call('/v1/responses', { model: 'alpha-only', input: 'hi', stream: true })
+  assert.equal(tool.status, 200)
+  assert.ok(tool.text.includes('response.output_item.added'))
+  assert.ok(tool.text.includes('function_call'))
+  assert.ok(tool.text.includes('response.function_call_arguments.delta'))
+  assert.ok(tool.text.includes('"type":"response.completed"'))
+  behavior = 'openai-json'
+  const text = await call('/v1/responses', { model: 'alpha-only', input: 'hi', stream: true })
+  assert.equal(text.status, 200)
+  assert.ok(text.text.includes('response.output_text.delta'))
+  assert.ok(text.text.includes('hello from upstream'))
+  assert.ok(text.text.includes('response.completed'))
+})
+
+await test('upstream errors are converted into the caller protocol', async () => {
+  behavior = 'error'
+  const anthropic = await call('/v1/messages', { model: 'alpha-only', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] })
+  assert.equal(anthropic.status, 500)
+  assert.equal(anthropic.json.type, 'error')
+  assert.equal(anthropic.json.error.type, 'api_error')
+  assert.equal(anthropic.json.error.message, 'upstream boom')
+  behavior = 'anthropic-error'
+  const chat = await call('/v1/chat/completions', { model: 'claude-only', messages: [{ role: 'user', content: 'hi' }] })
+  assert.equal(chat.status, 400)
+  assert.equal(chat.json.error.type, 'invalid_request_error')
+  assert.equal(chat.json.error.message, 'bad request from anthropic')
+  assert.equal(chat.json.type, undefined)
+})
+
+await test('a stalled upstream body times out with 504', async () => {
+  behavior = 'stall-body'
+  const response = await call('/v1/messages', {
+    model: 'alpha-only', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.equal(response.status, 504)
+  assert.ok(response.json.error.message.includes('local route'))
+})
+
+await test('an oversized request body is rejected with 413', async () => {
+  const response = await rawExchange('/v1/chat/completions', {
+    model: 'alpha-only', messages: [], padding: 'x'.repeat(10 * 1024 * 1024 + 10),
+  })
+  assert.match(response.received, /HTTP\/1\.1 413/)
+  assert.match(response.received, /exceeds/)
+})
+
+await test('a stalled same-protocol stream is torn down by the idle timeout', async () => {
+  behavior = 'stall-body'
+  const response = await rawExchange('/v1/chat/completions', { model: 'alpha-only', stream: true, messages: [] })
+  assert.match(response.received, /HTTP\/1\.1 200/)
+  const record = seen.at(-1)
+  for (let i = 0; i < 40 && !record.closed; i++) await sleep(50)
+  assert.equal(record.closed, true)
+})
+
+await test('configuration rejects invalid headers and non-object bodyOverrides', async () => {
+  assert.throws(() => resolveProfiles({
+    p: { api: 'openai-completions', baseURL: 'http://127.0.0.1:1/v1', models: [{ id: 'm' }], headers: { 'Bad Name': 'x' } },
+  }), /headers/)
+  assert.throws(() => resolveProfiles({
+    p: { api: 'openai-completions', baseURL: 'http://127.0.0.1:1/v1', models: [{ id: 'm' }], headers: { 'x-ok': 1 } },
+  }), /headers/)
+  assert.throws(() => resolveProfiles({
+    p: { api: 'openai-completions', baseURL: 'http://127.0.0.1:1/v1', models: [{ id: 'm' }], bodyOverrides: [] },
+  }), /bodyOverrides/)
+  assert.throws(() => resolveProfiles({
+    p: { api: 'openai-completions', baseURL: 'http://127.0.0.1:1/v1', models: [{ id: 'm' }], nativeCustomization: 'off' },
+  }), /nativeCustomization/)
 })
 
 await test('disabling stops the listener', async () => {

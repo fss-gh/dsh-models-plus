@@ -13,11 +13,53 @@ import { LocalRouteServer } from './local-route.ts'
 import { DEFAULT_LOCAL_ROUTE_PORT, resolveProfiles } from './config.ts'
 import type { PiAiProviderProfile, ResolvedPiAiProviderProfile } from './config.ts'
 import type { HarnessEventBus } from './harness.ts'
+import { installNativeBodyOverrides, prepareNativeRequest } from './native-request.ts'
 
 export interface LocalRouteConfig {
   enabled: Volatile<boolean>
   port: Volatile<number>
 }
+
+const VOLATILE_WRITE = Symbol.for('cosmokit.volatile.write')
+const LEGACY_VOLATILE_PATCH = Symbol.for('dsh-models-plus.legacy-volatile-resolve')
+
+/**
+ * A linked plugin can resolve its own published schemastery copy (3.18.x),
+ * which lacks `.volatile()`. DSH's settings service checks `meta.volatile`, but
+ * its Loader also expects resolved volatile fields to be cosmokit references
+ * (`{ get(), [Symbol.for('cosmokit.volatile.write')](next) }`) so it can update
+ * the running fiber in place. Patch the local resolver to add that wrapping
+ * when the host's native implementation is unavailable.
+ */
+function installLegacyVolatileResolver(): void {
+  const api = z as any
+  if (typeof api.resolve !== 'function' || api.resolve[LEGACY_VOLATILE_PATCH]) return
+  if (typeof api.boolean === 'function' && typeof api.boolean().volatile === 'function') return
+
+  const originalResolve = api.resolve
+  const innerSchemas = new WeakMap<object, any>()
+  const resolve = function (data: unknown, schema: any, options: any = {}, strict = false) {
+    if (schema?.meta?.volatile) {
+      let inner = innerSchemas.get(schema)
+      if (inner === undefined) {
+        inner = api({ ...schema, meta: { ...schema.meta, volatile: false } })
+        innerSchemas.set(schema, inner)
+      }
+      const [value, adapted] = originalResolve(data, inner, options, strict)
+      let current = value
+      const ref = Object.freeze({
+        get: () => current,
+        [VOLATILE_WRITE]: (next: unknown) => { current = next },
+      })
+      return [ref, adapted]
+    }
+    return originalResolve(data, schema, options, strict)
+  }
+  ;(resolve as any)[LEGACY_VOLATILE_PATCH] = true
+  api.resolve = resolve
+}
+
+installLegacyVolatileResolver()
 
 /**
  * Mark one configuration value loader-volatile, so an edit applies live.
@@ -26,18 +68,17 @@ export interface LocalRouteConfig {
  * declares neither the member nor a shape this package can augment (see
  * ./harness.ts), so the single call crossing that boundary names the method it
  * needs and keeps the receiver, because the modifier may return a new schema
- * rather than mutate this one.
- *
- * A host without the modifier — an older harness, or a plain Node import in a
- * test — gets the plain schema instead: the value then applies on the next
- * restart rather than live, which is a far smaller loss than the plugin
- * refusing to load at all.
+ * rather than mutate this one. When only the old published copy is available,
+ * set the same metadata marker; `installLegacyVolatileResolver` supplies the
+ * runtime reference wrapping the Loader expects.
  * @param schema - the schema to mark volatile.
  * @returns the harness's schema when it supports the modifier, otherwise the input.
  */
 function volatileSchema<T>(schema: T): T {
-  const modifier = (schema as T & { volatile?: () => T }).volatile
-  return typeof modifier === 'function' ? modifier.call(schema) : schema
+  const marked = schema as T & { volatile?: () => T; meta?: { volatile?: boolean } }
+  if (typeof marked.volatile === 'function') return marked.volatile.call(schema)
+  if (marked.meta !== undefined) marked.meta.volatile = true
+  return schema
 }
 
 export const Config = z.object({
@@ -113,6 +154,9 @@ export function apply(ctx: Context, config: LocalRouteConfig): void {
    * call, and a request must never pay for it.
    */
   let profiles: ReadonlyMap<string, ResolvedPiAiProviderProfile> = new Map()
+  // The loader, settings and boot services emit these; see ./harness.ts for why
+  // the published cordis event map does not carry them.
+  const bus = ctx as unknown as HarnessEventBus
 
   /**
    * Re-resolve the route set, keeping the previous one when the replacement is
@@ -140,6 +184,25 @@ export function apply(ctx: Context, config: LocalRouteConfig): void {
     }
   }
 
+  // DSH's own pi-ai adapter copies profile.headers into the request headers
+  // before this waterfall. Use it to remove those headers when native
+  // customization is disabled, or to tag enabled routes for the fetch wrapper
+  // that merges body overrides into the final JSON payload.
+  bus.on('llm-pi-ai/request-headers', (request, headers, next) => {
+    if (typeof next !== 'function') return headers
+    try {
+      prepareNativeRequest(request.provider, profiles.get(request.provider), headers)
+    } catch (error) {
+      // Fail open: a tag failure must not break DSH's native model call.
+      ctx.logger.warn('dsh-local-route: native request customization skipped (%s)', message(error))
+    }
+    return next()
+  })
+  ctx.effect(() => {
+    const restore = installNativeBodyOverrides(() => profiles)
+    return () => { restore() }
+  })
+
   const resolveApiKey = async (provider: string, profile: ResolvedPiAiProviderProfile): Promise<string | undefined> => {
     const ref = profile.apiKeyEnv
     if (!ref) return undefined
@@ -150,7 +213,14 @@ export function apply(ctx: Context, config: LocalRouteConfig): void {
         if (hit?.value && hit.value.length > 0) return hit.value
       }
     } catch {}
-    return process.env[ref]
+    const fromEnv = process.env[ref]
+    if (typeof fromEnv === 'string' && fromEnv.length > 0) return fromEnv
+    // A profile that names a credential but cannot produce it must fail loudly:
+    // calling the upstream unauthenticated turns a configuration mistake into a
+    // confusing provider error, or worse, a silent anonymous request.
+    throw new Error(
+      `llm-pi-ai: credential "${ref}" for provider "${provider}" is not configured in Credentials or the environment`,
+    )
   }
 
   const server = new LocalRouteServer({
@@ -185,9 +255,6 @@ export function apply(ctx: Context, config: LocalRouteConfig): void {
 
   sync()
 
-  // The loader, settings and boot services emit these; see ./harness.ts for why
-  // the published cordis event map does not carry them.
-  const bus = ctx as unknown as HarnessEventBus
   bus.on('loader/volatile-update', sync)
   bus.on('settings/document-updated', () => { sync() })
   bus.on('app-boot/config-reload', () => { sync() })

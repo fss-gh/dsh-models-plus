@@ -28,6 +28,15 @@ export interface HarnessEvents {
   'settings/document-updated': (namespace: string) => void
   /** Boot finished loading configuration, so plugins may re-read it. */
   'app-boot/config-reload': () => void
+  /**
+   * DSH's pi-ai adapter waterfall around per-call request headers. Listeners
+   * call `next()` to obtain the prepared Headers and may return an edited copy.
+   */
+  'llm-pi-ai/request-headers': (
+    request: { provider: string; model: string; baseURL: string; sessionId?: string; purpose?: string },
+    headers: Headers,
+    next: () => Headers,
+  ) => Headers
 }
 
 /** The host event bus, narrowed to {@link HarnessEvents}. */

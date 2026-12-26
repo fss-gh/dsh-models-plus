@@ -18,6 +18,7 @@ import type { CacheRetention, ModelThinkingLevel, Provider, ThinkingBudgets, Tra
 import z from '@deepseek-ai/schemastery'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
+import { validateHeaderName, validateHeaderValue } from 'node:http'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { resolveRetryPolicy, RetryPolicySchema } from '@deepseek-ai/dsh-llm'
 import type { ResolvedRetryPolicy, RetryPolicyConfig } from '@deepseek-ai/dsh-llm'
@@ -134,6 +135,12 @@ export interface PiAiProviderProfile {
    * override the fields pi-ai assembles; nested keys replace whole subtrees.
    */
   bodyOverrides?: Record<string, unknown>
+  /**
+   * Whether {@link headers} and {@link bodyOverrides} also apply to DSH's own
+   * model calls for this route. Omission means enabled; `false` keeps request
+   * customization limited to local route proxy requests.
+   */
+  nativeCustomization?: boolean
   /** Provider-neutral pi-ai reasoning level. */
   reasoning?: ModelThinkingLevel
   /** Token budgets used by reasoning providers that support them. */
@@ -268,6 +275,7 @@ const profile = z.object({
   defaultInput: z.array(z.union(MODALITIES)).default([...DEFAULT_INPUT]),
   headers: z.dict(z.string()),
   bodyOverrides: z.dict(z.any()),
+  nativeCustomization: z.boolean(),
   reasoning: z.union(THINKING_LEVELS),
   thinkingBudgets,
   cacheRetention: z.union(['none', 'short', 'long']),
@@ -321,6 +329,23 @@ function rejectRemovedFields(provider: string, source: PiAiProviderProfile): voi
   }
 }
 
+function assertHeaderMap(provider: string, headers: unknown): void {
+  if (headers === undefined) return
+  if (typeof headers !== 'object' || headers === null || Array.isArray(headers)) {
+    throw new Error(`llm-pi-ai: provider "${provider}" headers must be an object mapping header names to string values`)
+  }
+  for (const [name, value] of Object.entries(headers)) {
+    try {
+      validateHeaderName(name)
+      if (typeof value !== 'string') throw new TypeError('value must be a string')
+      validateHeaderValue(name, value)
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      throw new Error(`llm-pi-ai: provider "${provider}" headers entry "${name}" is invalid: ${reason}`)
+    }
+  }
+}
+
 /**
  * Validate profiles and return a detached route-keyed map suitable for
  * per-request reads. This is the one explicit resolve step, so an omitted dict
@@ -340,6 +365,14 @@ export function resolveProfiles(
   for (const [provider, source] of entries) {
     rejectRemovedFields(provider, source)
     if (provider.length === 0) throw new Error('llm-pi-ai: provider names must be non-empty')
+    assertHeaderMap(provider, source.headers)
+    if (source.bodyOverrides !== undefined
+      && (typeof source.bodyOverrides !== 'object' || source.bodyOverrides === null || Array.isArray(source.bodyOverrides))) {
+      throw new Error(`llm-pi-ai: provider "${provider}" bodyOverrides must be an object`)
+    }
+    if (source.nativeCustomization !== undefined && typeof source.nativeCustomization !== 'boolean') {
+      throw new Error(`llm-pi-ai: provider "${provider}" nativeCustomization must be a boolean`)
+    }
     if (source.baseURL !== undefined && source.baseURL.length === 0) {
       throw new Error(`llm-pi-ai: provider "${provider}" has an empty baseURL`)
     }
